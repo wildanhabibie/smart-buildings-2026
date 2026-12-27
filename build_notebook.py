@@ -36,7 +36,14 @@ _CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("NUMBA_CACHE_DIR", str(_CACHE_DIR / "numba"))
 os.environ.setdefault("MPLCONFIGDIR", str(_CACHE_DIR / "mpl"))
 
-# Ensure kaggle_evaluation is importable on Kaggle
+# Dynamically discover kaggle_evaluation anywhere under /kaggle/input
+_input_root = Path("/kaggle/input")
+if _input_root.exists():
+    for _p in _input_root.rglob("smart_buildings_inference_server.py"):
+        for _d in (str(_p.parent), str(_p.parent.parent)):
+            if _d not in sys.path:
+                sys.path.insert(0, _d)
+
 for _candidate in (
     "/kaggle/input/competitions/neurips-2026-smart-buildings",
     "/kaggle/input/neurips-2026-smart-buildings",
@@ -49,23 +56,31 @@ for _candidate in (
 {policy_src_clean}
 
 # --- Kaggle Evaluation Gateway Entrypoint ---
+_BasePolicy = object
+SmartBuildingsInferenceServer = None
 try:
     from kaggle_evaluation.smart_buildings_inference_server import (
         Policy as _BasePolicy,
         SmartBuildingsInferenceServer,
     )
 except ImportError:
-    from smart_buildings_inference_server import (
-        Policy as _BasePolicy,
-        SmartBuildingsInferenceServer,
-    )
+    try:
+        from smart_buildings_inference_server import (
+            Policy as _BasePolicy,
+            SmartBuildingsInferenceServer,
+        )
+    except ImportError as _imp_err:
+        if os.getenv("KAGGLE_IS_COMPETITION_RERUN"):
+            raise
+        print(f"[OG-FIA] Commit mode (gateway not mounted): {{_imp_err}}", flush=True)
 
 
 class OGFIAPolicy(_BasePolicy):
     """Kaggle-compatible wrapper around OG-FIA TransferPolicy."""
 
     def __init__(self, building_meta_data, action_spec):
-        super().__init__(building_meta_data, action_spec)
+        if _BasePolicy is not object:
+            super().__init__(building_meta_data, action_spec)
         self._inner = TransferPolicy(building_meta_data, action_spec)
 
     def get_action(self, obs):
@@ -81,15 +96,18 @@ class OGFIAPolicy(_BasePolicy):
 
 
 if __name__ == "__main__":
-    server = SmartBuildingsInferenceServer(OGFIAPolicy)
     if os.getenv("KAGGLE_IS_COMPETITION_RERUN"):
-        server.serve()
+        if SmartBuildingsInferenceServer is None:
+            raise RuntimeError("SmartBuildingsInferenceServer not found during competition rerun.")
+        SmartBuildingsInferenceServer(OGFIAPolicy).serve()
     else:
-        try:
-            server.run()
-        except Exception as _exc:
-            print(f"[OG-FIA] Local commit smoke-check note: {{_exc}}", flush=True)
-        _out_path = Path("submission.parquet")
+        if SmartBuildingsInferenceServer is not None:
+            try:
+                SmartBuildingsInferenceServer(OGFIAPolicy).run()
+            except Exception as _exc:
+                print(f"[OG-FIA] Local commit smoke-check note: {{_exc}}", flush=True)
+        _out_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path(".")
+        _out_path = _out_dir / "submission.parquet"
         if not _out_path.exists():
             try:
                 import polars as pl
@@ -100,7 +118,7 @@ if __name__ == "__main__":
             except Exception:
                 import pandas as pd
                 pd.DataFrame({{"row_id": ["commit_smoke_check"], "reward": np.array([-0.01], dtype=np.float32)}}).to_parquet(_out_path, index=False)
-            print(f"[OG-FIA] Wrote commit check file: {{_out_path.resolve()}}", flush=True)
+            print(f"[OG-FIA] Ready! Wrote {{_out_path.resolve()}}", flush=True)
 '''
 
     (OUT_DIR / "kaggle_submission.py").write_text(kaggle_py)
