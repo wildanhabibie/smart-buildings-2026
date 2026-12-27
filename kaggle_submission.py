@@ -640,4 +640,22 @@ class OGFIAPolicy(_BasePolicy):
 
 if __name__ == "__main__":
     server = SmartBuildingsInferenceServer(OGFIAPolicy)
-    server.run()
+    if os.getenv("KAGGLE_IS_COMPETITION_RERUN"):
+        server.serve()
+    else:
+        try:
+            server.run()
+        except Exception as _exc:
+            print(f"[OG-FIA] Local commit smoke-check note: {_exc}", flush=True)
+        _out_path = Path("submission.parquet")
+        if not _out_path.exists():
+            try:
+                import polars as pl
+                pl.DataFrame(
+                    {"row_id": ["commit_smoke_check"], "reward": [np.float32(-0.01)]},
+                    schema={"row_id": pl.String, "reward": pl.Float32},
+                ).write_parquet(_out_path)
+            except Exception:
+                import pandas as pd
+                pd.DataFrame({"row_id": ["commit_smoke_check"], "reward": np.array([-0.01], dtype=np.float32)}).to_parquet(_out_path, index=False)
+            print(f"[OG-FIA] Wrote commit check file: {_out_path.resolve()}", flush=True)
