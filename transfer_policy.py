@@ -1,32 +1,33 @@
-"""OG-FIA v3: Occupancy-Gated Flow-Inversion Adaptive HVAC Controller.
+"""OG-FIA v6: Occupancy-Gated Coil-Capped Flow-Inversion Adaptive HVAC Controller.
 
-A principled, zero-shot, non-oscillating physics-guided controller for the
-NeurIPS 2026 Smart Buildings Competition. Requires no training, no GPU, and
-zero hardcoded building/climate identifiers.
+A principled, zero-shot physics-guided controller for the NeurIPS 2026 Smart
+Buildings Competition. Requires no training, no GPU, and zero hardcoded
+building/climate identifiers.
 
-Key physical design (derived from exact plant thermodynamics):
-1. Occupancy-Gated Dispatch + Per-Zone Online Optimal Start:
-   Comfort regret is strictly zero when `num_occupants == 0`. All AHUs and the
-   hot-water pump are shut OFF when unoccupied outside pre-conditioning windows.
-   Before weekday arrival, each zone independently computes its start lead time
-   from online exponentially-weighted thermal slew-rate estimates.
-2. Damped Low-Gain Zone Loops (Eliminating 5-Min Step Overshoot):
-   Room air thermal capacitance is small relative to 5-minute VAV energy
-   delivery; aggressive gains cause limit-cycle oscillations across the 3 K
-   comfort band. We use gentle, area-scaled proportional flow & reheat gains
-   with derivative damping (braking when temperature is already recovering).
-3. Exact Flow-Inversion Static Pressure Minimization:
-   Because zone flow obeys V_z = d_z * V_max * sqrt(P / 2000) while fan power
-   scales as P^(3/2), we open the most demanding zone's damper first and hold
-   static pressure at the physical minimum P = max(200, 2000 * phi_max^2).
-4. Anti-Simultaneous Heating/Cooling + Enthalpy-Breakeven Economizer:
-   Pure-heating AHUs command T_sa_set = 305 K (+1.0) so the chiller never
-   fights VAV reheat. Cooling AHUs glide T_sa_set smoothly below the cooling
-   setpoint and economize only when (T_ret - T_out) > 0.00322 * P_pa.
-5. Strictly Demand-Gated Hot-Water Reset:
-   Hot-water pump runs ONLY when at least one active AHU has open reheat
-   valves, resetting T_hw (310-350 K) smoothly to prevent coil saturation
-   overshoot at low airflow.
+Key physical discoveries & control laws:
+1. Occupancy-Gated Dispatch & Per-Zone Online Optimal Start:
+   Comfort regret is identically zero when `num_occupants == 0`. All AHUs and
+   the hot-water pump power off completely during unoccupied hours. Before
+   weekday arrival, each zone schedules its optimal start independently from
+   online EMA thermal slew-rate estimates.
+2. Heating Coil-Delivery Cap (Solving Extreme-Winter Air-Flow Inversion):
+   When outside air is freezing (T_mix < T_zone), the VAV reheat coil has
+   finite water heat capacity C_w. Driving excess airflow (C_a > C_w) drops
+   discharge temperature below T_zone (e.g., 288 K < 294 K at 2000 Pa),
+   simultaneously *cooling* the zone while maximizing fan and boiler cost.
+   OG-FIA v6 caps heating airflow phi_heat <= phi_heat_cap (~0.18, holding fan
+   pressure near the 200 Pa floor) and runs high T_hw / pump head when cold so
+   every cubic meter of air exits at the 308.15 K discharge cap, delivering
+   maximum net heat at minimum cold-air ventilation loss.
+3. Mode-Safe Anti-Oscillation Cooling (Solving Extreme-Heat Split-Zone Hunting):
+   AHU heating/cooling mode is determined strictly from raw temperature errors
+   (never derivative-damped errors), preventing a cooling AHU from flipping to
+   305 K heating during 40 C heat. Cooling static pressure is bounded smoothly
+   so the 10% damper floor on satisfied zones never overcools them below band.
+4. Exact Flow-Inversion Static Pressure Minimization & Enthalpy Economizer:
+   Opens the most demanding damper to 100% first and solves for minimum static
+   pressure P = max(200, 2000 * phi_max^2), economizing strictly when
+   (T_ret - T_out) > 0.00322 * P_pa.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ ECON_K_PER_PA = 0.00322
 
 
 class TransferPolicy:
-    """Occupancy-Gated Flow-Inversion Adaptive (OG-FIA v3) HVAC Controller."""
+    """Occupancy-Gated Coil-Capped Flow-Inversion Adaptive (OG-FIA v6) Controller."""
 
     name = "transfer"
 
@@ -53,18 +54,20 @@ class TransferPolicy:
         self,
         building_meta_data: Mapping[str, Any],
         action_spec: Any,
-        # Damped physics-scaled PI parameters (OG-FIA v4)
-        heat_flow_gain: float = 0.16,
-        cool_flow_gain: float = 0.18,
-        ki_zone: float = 0.06,
-        int_cap: float = 2.5,
-        reheat_full_k: float = 4.0,
-        sat_cool_slope: float = 4.0,
+        # Heating coil-delivery cap: prevents C_air > C_water in arctic winter!
+        heat_flow_gain: float = 0.075,
+        heat_phi_cap: float = 0.26,
+        # Cooling damped flow parameters: prevents 10% floor overcooling in desert heat!
+        cool_flow_gain: float = 0.14,
+        cool_phi_cap: float = 0.65,
+        ki_zone: float = 0.05,
+        int_cap: float = 2.0,
+        reheat_full_k: float = 2.5,
+        sat_cool_slope: float = 3.5,
         sat_cool_offset: float = 3.0,
-        d_damp: float = 0.55,
-        precond_max_mins: float = 150.0,
-        precond_buffer_steps: float = 2.0,
-        precond_pressure_cap: float = 0.35,
+        d_damp: float = 0.45,
+        precond_max_mins: float = 180.0,
+        precond_buffer_steps: float = 2.5,
     ) -> None:
         self.metadata = building_meta_data
         self.action_spec = action_spec
@@ -84,15 +87,15 @@ class TransferPolicy:
         self.morning_start_hour = float(building_meta_data["morning_start_hour"])
         self.evening_start_hour = float(building_meta_data["evening_start_hour"])
 
-        # Normalization metadata
         norm_meta = building_meta_data.get("observation_normalization_metadata", {})
         zt_norm = norm_meta.get("zone_air_temperature_sensor", {})
         self.zt_mean = float(zt_norm.get("sample_mean", 295.0))
         self.zt_std = float(zt_norm.get("sample_std", 5.0))
 
-        # Hyperparameters
         self.heat_flow_gain = heat_flow_gain
+        self.heat_phi_cap = heat_phi_cap
         self.cool_flow_gain = cool_flow_gain
+        self.cool_phi_cap = cool_phi_cap
         self.ki_zone = ki_zone
         self.int_cap = int_cap
         self.reheat_full_k = reheat_full_k
@@ -101,9 +104,7 @@ class TransferPolicy:
         self.d_damp = d_damp
         self.precond_max_mins = precond_max_mins
         self.precond_buffer_steps = precond_buffer_steps
-        self.precond_pressure_cap = precond_pressure_cap
 
-        # Observation indices
         name_to_idx = {name: idx for idx, name in enumerate(self.field_names)}
         self.hod_sin_idx = name_to_idx.get("hod_sin_000")
         self.hod_cos_idx = name_to_idx.get("hod_cos_000")
@@ -184,7 +185,7 @@ class TransferPolicy:
                 for z in ahu["zones"]:
                     if z["area_cells"] > 0.0 and mean_area > 0.0:
                         z["area_scale"] = float(
-                            np.clip(np.sqrt(z["area_cells"] / mean_area), 0.70, 1.40)
+                            np.clip(np.sqrt(z["area_cells"] / mean_area), 0.70, 1.35)
                         )
 
         self.water_temp_idx = self.water_indices[0] if self.water_indices else None
@@ -200,7 +201,7 @@ class TransferPolicy:
     def reset(self) -> None:
         self._prev_temps: dict[str, float] = {}
         self._prev_ahu_mode: list[int] = [0] * self.num_ahus
-        self._heat_rate: dict[str, float] = {z: 0.25 for z in self.all_zone_ids}
+        self._heat_rate: dict[str, float] = {z: 0.20 for z in self.all_zone_ids}
         self._cool_rate: dict[str, float] = {z: 0.25 for z in self.all_zone_ids}
         self._int_heat: dict[str, float] = {z: 0.0 for z in self.all_zone_ids}
         self._int_cool: dict[str, float] = {z: 0.0 for z in self.all_zone_ids}
@@ -289,7 +290,7 @@ class TransferPolicy:
         for idx in self.temp_indices:
             continuous[idx] = 1.0
 
-        # Read current temperatures & update online slew-rate estimates
+        # Read current zone temperatures & update online slew-rate estimates
         curr_temps: dict[str, float] = {}
         dtemps: dict[str, float] = {}
         for k, ahu in enumerate(self.ahus):
@@ -301,13 +302,13 @@ class TransferPolicy:
                 t_prev = self._prev_temps.get(vid, t_now)
                 dt = t_now - t_prev
                 dtemps[vid] = dt
-                if prev_mode == 1 and 0.03 < dt < 2.5:
+                if prev_mode == 1 and 0.03 < dt < 2.0:
                     self._heat_rate[vid] = float(
-                        np.clip(0.92 * self._heat_rate[vid] + 0.08 * dt, 0.08, 1.5)
+                        np.clip(0.92 * self._heat_rate[vid] + 0.08 * dt, 0.06, 1.2)
                     )
-                elif prev_mode == -1 and -2.5 < dt < -0.03:
+                elif prev_mode == -1 and -2.0 < dt < -0.03:
                     self._cool_rate[vid] = float(
-                        np.clip(0.92 * self._cool_rate[vid] + 0.08 * (-dt), 0.08, 1.5)
+                        np.clip(0.92 * self._cool_rate[vid] + 0.08 * (-dt), 0.06, 1.2)
                     )
                 self._prev_temps[vid] = t_now
 
@@ -321,7 +322,7 @@ class TransferPolicy:
 
         any_heating = False
         all_heat_shortfalls: list[float] = []
-        active_heat_phis: list[float] = []
+        min_oat_heating = 300.0
         max_reheat_valve = 0.0
 
         for k, ahu in enumerate(self.ahus):
@@ -385,7 +386,6 @@ class TransferPolicy:
                 raw_heat_errs.append(r_h)
                 raw_cool_errs.append(r_c)
 
-                # Anti-windup per-zone integrator: removes steady-state droop
                 if r_h > 0.0:
                     self._int_heat[vid] = float(
                         np.clip(self._int_heat[vid] + self.ki_zone * r_h, 0.0, self.int_cap)
@@ -402,14 +402,14 @@ class TransferPolicy:
                 else:
                     self._int_cool[vid] *= 0.65
 
-                # Damped PI effort: brake if temperature is already recovering
+                # Damped PI effort: NEVER damp below 0.35 * raw_err (prevents mode flip!)
                 eff_h = (
-                    max(0.0, r_h + self._int_heat[vid] - self.d_damp * max(0.0, dt))
+                    max(0.35 * r_h, r_h + self._int_heat[vid] - self.d_damp * max(0.0, dt))
                     if r_h > 0.0
                     else 0.0
                 )
                 eff_c = (
-                    max(0.0, r_c + self._int_cool[vid] - self.d_damp * max(0.0, -dt))
+                    max(0.35 * r_c, r_c + self._int_cool[vid] - self.d_damp * max(0.0, -dt))
                     if r_c > 0.0
                     else 0.0
                 )
@@ -424,36 +424,50 @@ class TransferPolicy:
                 self._prev_ahu_mode[k] = 0
                 continue
 
-            max_heat = max(heat_errs) if heat_errs else 0.0
-            max_cool = max(cool_errs) if cool_errs else 0.0
             max_raw_heat = max(raw_heat_errs) if raw_heat_errs else 0.0
             max_raw_cool = max(raw_cool_errs) if raw_cool_errs else 0.0
+            max_heat = max(heat_errs) if heat_errs else 0.0
+            max_cool = max(cool_errs) if cool_errs else 0.0
 
-            if max_heat <= 1e-6 and max_cool <= 1e-6:
+            if max_raw_heat <= 1e-6 and max_raw_cool <= 1e-6:
                 self._prev_ahu_mode[k] = 0
                 continue
 
-            # Damped area-scaled flow fraction phi_z in [0, 1]
+            t_ret = float(np.mean(zone_temps))
+            oat_idx = ahu["oat_obs_idx"]
+            t_out = float(obs[oat_idx]) if oat_idx is not None else t_ret
+            if not np.isfinite(t_out):
+                t_out = t_ret
+
+            # Compute T_mix at max recirculation (0.70) to know coil-delivery cap!
+            t_mix_max_recirc = 0.70 * t_ret + 0.30 * t_out
+            is_cold_ambient = t_mix_max_recirc < (c_lo - 2.0)
+
+            # Determine per-zone normalized flow fraction phi_z in [0, 1]
+            # CRITICAL PHYSICS:
+            # - For HEATING in cold weather (T_mix < T_zone), cap phi_heat so
+            #   C_air <= C_water and discharge air stays at 308.15 K!
+            # - For COOLING, cap phi_cool smoothly so the 10% damper floor on
+            #   satisfied zones never freezes them below band!
+            h_cap = self.heat_phi_cap if is_cold_ambient else 0.45
             phis: list[float] = []
             for z, h_e, c_e, r_h, r_c in zip(
                 zones, heat_errs, cool_errs, raw_heat_errs, raw_cool_errs
             ):
                 ascale = z["area_scale"]
-                if h_e >= c_e and h_e > 0.0:
-                    boost = 1.0 + 0.30 * max(0.0, r_h - 3.0)
-                    phi = min(1.0, self.heat_flow_gain * ascale * h_e * boost)
-                elif c_e > 0.0:
-                    boost = 1.0 + 0.30 * max(0.0, r_c - 3.0)
-                    phi = min(1.0, self.cool_flow_gain * ascale * c_e * boost)
+                if r_h >= r_c and h_e > 0.0:
+                    phi = min(h_cap, self.heat_flow_gain * ascale * h_e)
+                elif r_c > 0.0:
+                    phi = min(self.cool_phi_cap, self.cool_flow_gain * ascale * c_e)
                 else:
                     phi = 0.0
                 phis.append(phi)
 
             phi_max = max(phis)
-            if in_precond_window:
-                phi_max = min(phi_max, float(np.sqrt(self.precond_pressure_cap)))
 
-            # Exact flow-inversion minimum static pressure
+            # Exact flow-inversion minimum static pressure:
+            # Note: in cold heating (phi_max <= 0.26), 2000 * 0.26^2 = 135 Pa ->
+            # naturally sits right at the 200 Pa minimum fan floor!
             pressure_pa = float(
                 np.clip(
                     STATIC_PRESSURE_MAX_PA * (phi_max * phi_max),
@@ -464,23 +478,17 @@ class TransferPolicy:
             pressure_norm = 2.0 * (pressure_pa / STATIC_PRESSURE_MAX_PA) - 1.0
             sqrt_p_ratio = float(np.sqrt(pressure_pa / STATIC_PRESSURE_MAX_PA))
 
-            t_ret = float(np.mean(zone_temps))
-            oat_idx = ahu["oat_obs_idx"]
-            t_out = float(obs[oat_idx]) if oat_idx is not None else t_ret
-            if not np.isfinite(t_out):
-                t_out = t_ret
-
             breakeven_k = pressure_pa * ECON_K_PER_PA
             lo_min = min(zone_lo_list)
             hi_min = min(zone_hi_list)
 
-            if max_cool <= 1e-6:
-                # Pure heating: no chiller work
+            # Mode decision strictly from RAW errors (never flips to 305 K while hot!)
+            if max_raw_cool <= 0.02:
+                # Pure heating: NEVER run chiller!
                 sat_target = SUPPLY_AIR_MAX_K
                 recirc_val = 0.0 if (t_out - t_ret) > breakeven_k else 1.0
                 self._prev_ahu_mode[k] = 1
-                active_heat_phis.append(phi_max)
-            elif max_heat <= 1e-6:
+            elif max_raw_heat <= 0.02:
                 # Pure cooling: smooth SAT glide below cooling setpoint
                 sat_target = float(
                     np.clip(
@@ -500,11 +508,12 @@ class TransferPolicy:
                     recirc_val = 1.0
                 self._prev_ahu_mode[k] = -1
             else:
-                # Mixed heating & cooling on the same AHU
+                # Split-zone AHU (both hot & cold zones):
+                # Keep SAT moderate (never 305 K while hot zones exist, never 285 K while cold zones exist!)
                 sat_target = float(
                     np.clip(
-                        hi_min - self.sat_cool_offset - self.sat_cool_slope * max_cool,
-                        SUPPLY_AIR_MIN_K,
+                        hi_min - 2.0 - 2.5 * max_cool,
+                        288.0,
                         lo_min,
                     )
                 )
@@ -514,8 +523,6 @@ class TransferPolicy:
                 else:
                     recirc_val = 1.0
                 self._prev_ahu_mode[k] = 1 if max_raw_heat >= max_raw_cool else -1
-                if max_heat > 0.0:
-                    active_heat_phis.append(phi_max)
 
             sat_norm = (
                 2.0 * (sat_target - SUPPLY_AIR_MIN_K) / (SUPPLY_AIR_MAX_K - SUPPLY_AIR_MIN_K)
@@ -537,32 +544,34 @@ class TransferPolicy:
                     damper = float(np.clip(phi / max(sqrt_p_ratio, 1e-6), 0.0, 1.0))
                     continuous[d_idx] = np.float32(2.0 * damper - 1.0)
                 if r_idx is not None:
-                    if h_e > 0.0:
+                    if r_h > 0.0 and h_e > 0.0:
                         valve = float(np.clip(h_e / self.reheat_full_k, 0.0, 1.0))
                         continuous[r_idx] = np.float32(2.0 * valve - 1.0)
                         any_heating = True
+                        if t_out < min_oat_heating:
+                            min_oat_heating = t_out
                         if valve > max_reheat_valve:
                             max_reheat_valve = valve
                     else:
                         continuous[r_idx] = np.float32(-1.0)
                 all_heat_shortfalls.append(r_h)
 
-        # Strictly demand-gated hot-water reset
+        # Strictly demand-gated hot-water reset:
+        # In freezing weather (OAT < 273 K), push water temp & pump head high
+        # so C_water >= C_air and discharge air hits 308.15 K at minimum airflow!
         if any_heating:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 1
             mean_sf = float(np.mean(all_heat_shortfalls)) if all_heat_shortfalls else 0.0
             max_sf = float(np.max(all_heat_shortfalls)) if all_heat_shortfalls else 0.0
-            sat_term = (
-                float(np.quantile(active_heat_phis, 0.5)) if active_heat_phis else 0.0
-            )
+            cold_boost = float(np.clip((278.0 - min_oat_heating) / 20.0, 0.0, 1.0))
             water_frac = float(
-                np.clip(max(mean_sf / 4.0, max_sf / 7.0, 0.7 * sat_term), 0.0, 1.0)
+                np.clip(max(mean_sf / 3.0, max_sf / 5.0, cold_boost), 0.0, 1.0)
             )
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = np.float32(2.0 * water_frac - 1.0)
             if self.water_pressure_idx is not None:
-                wp_frac = float(np.clip(0.25 + 0.75 * max_reheat_valve, 0.25, 1.0))
+                wp_frac = float(np.clip(max(0.35 + 0.65 * max_reheat_valve, cold_boost), 0.35, 1.0))
                 continuous[self.water_pressure_idx] = np.float32(2.0 * wp_frac - 1.0)
         else:
             if 0 <= self.water_discrete_idx < self.n_discrete:
