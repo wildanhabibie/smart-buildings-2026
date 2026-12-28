@@ -51,7 +51,7 @@ All evaluations use the official patched energy-balance simulator (`boiler.energ
 | OG-FIA v2 (Undamped) | High-gain flow inversion (limit-cycle) | 0.06085 | 0.12085 | 0.24619 | 0.23104 | — | — | 0.61× *(4-clim)* |
 | OG-FIA v5 (Setback) | + Night setback guard + uncapped high-$T_{\text{hw}}$ | 0.00516 | 0.01372 | 0.25032 | 0.07173 | — | — | 1.17× *(4-clim)* |
 | OG-FIA v4 *(Kaggle LB 0.04359)* | Damped area-scaled PI + pure unoccupied OFF | 0.00509 | 0.00505 | 0.19084 | 0.07228 | 0.03045 | 0.06074 | 1.41× (-28.9%) |
-| **OG-FIA v6 (Final)** | **+ Arctic coil-delivery cap + mode-safe cooling** | **0.00417** | **0.00475** | **0.07150** | **0.04515** | **0.02738** | **0.03059** | **2.79× (-64.2%)** |
+| **OG-FIA v6 (Final)** *(Kaggle LB 0.02899)* | **+ Arctic coil-delivery cap + mode-safe cooling** | **0.00417** | **0.00475** | **0.07150** | **0.04515** | **0.02738** | **0.03059** | **2.79× (-64.2%)** |
 
 ### Table 2: Zero-Shot Cross-Building & Climate Transfer (3 Buildings, 30–85 Zones, 3–9 AHUs)
 
@@ -70,7 +70,7 @@ All evaluations use the official patched energy-balance simulator (`boiler.energ
 ### Key Findings & Compute Profile
 - **Solving Coil-Delivery Inversion transforms arctic heating:** Capping cold-weather heating airflow ($\phi_{\text{heat}} \le 0.26$) cut Fairbanks regret from `0.19084` to **`0.07150`** (**$-62.5\%$**, $3.0\times$ better than `pid_water`) and generalized zero-shot to the 85-zone `building_train_2/fairbanks_2` (**`0.03345`** vs. `0.07981`, $2.4\times$ better).
 - **Mode-safe cooling eliminates extreme-heat hunting:** Deciding AHU mode from raw errors and capping $\phi_{\text{cool}} \le 0.65$ cut Phoenix regret from `0.07228` to **`0.04515`** (**$-37.5\%$**, $3.0\times$ better than `pid_water`) and improved Singapore from `0.03045` to **`0.02738`**, surpassing `pid_water` on every single climate regime.
-- **Official Kaggle Gateway Validation:** OG-FIA v4 passed Kaggle's hidden evaluation gateway offline on CPU (`0.04359` Public LB); OG-FIA v6 cuts local mean regret by more than **$2\times$** relative to v4 while maintaining identical `< 0.1 ms/step` CPU latency (`< 0.8 s` per 30-day episode).
+- **Official Kaggle Hidden-Gateway Validation:** On Kaggle's official 30-scenario hidden evaluation gateway (offline CPU, zero training), upgrading from OG-FIA v4 to **OG-FIA v6** reduced Public Leaderboard regret by **$-33.5\%$** from `0.04359` to **`0.02899`**—closely matching our local 8-scenario zero-shot mean (`0.02826`)—at `< 0.1 ms/step` CPU latency (`< 0.8 s` per 30-day episode).
 
 ---
 

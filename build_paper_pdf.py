@@ -406,7 +406,7 @@ All experiments use the official patched energy-balance simulator (<code>boiler.
     </tr>
     <tr class="highlight">
       <td>OG-FIA v6</td>
-      <td>+ Arctic coil cap + mode-safe cooling</td>
+      <td>+ Arctic coil cap + mode-safe cooling (Kaggle LB 0.02899)</td>
       <td>0.00417</td><td>0.00475</td><td>0.07150</td><td>0.04515</td><td>0.02738</td><td>0.03059</td><td>2.79× (−64.2%)</td>
     </tr>
   </tbody>
@@ -447,7 +447,7 @@ All experiments use the official patched energy-balance simulator (<code>boiler.
 <ul>
   <li><b>Coil-Delivery Cap transforms arctic heating:</b> Fixing airflow inversion cut Fairbanks regret by <b>62.5%</b> (0.19084 → 0.07150) and transferred zero-shot to the 85-zone <code>building_train_2/fairbanks_2</code> (0.03345 vs. 0.07981, 2.4× better).</li>
   <li><b>Mode-safe cooling eliminates desert hunting &amp; tropical droop:</b> Raw-error mode gating and φ<sub>cool</sub> ≤ 0.65 cut Phoenix by <b>37.5%</b> (0.07228 → 0.04515) and improved Singapore (0.03045 → 0.02738), outperforming <code>pid_water</code> across every climate.</li>
-  <li><b>Official Kaggle Verification &amp; Compute:</b> OG-FIA v4 succeeded on Kaggle's hidden offline CPU gateway with Public LB <b>0.04359</b>; OG-FIA v6 halves local regret relative to v4 at identical &lt; 0.1 ms/step CPU latency (&lt; 0.8 s per 30-day episode).</li>
+  <li><b>Official Kaggle Hidden-Gateway Validation:</b> On Kaggle's official 30-scenario hidden test gateway (offline CPU), upgrading OG-FIA v4 → <b>OG-FIA v6</b> cut Public LB regret by <b>−33.5%</b> (0.04359 → <b>0.02899</b>), closely matching our local 8-scenario zero-shot mean (0.02826) at &lt; 0.1 ms/step CPU latency (&lt; 0.8 s per 30-day episode).</li>
 </ul>
 
 <h2>4. Limitations &amp; Future Work</h2>
